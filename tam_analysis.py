@@ -1,0 +1,438 @@
+"""
+Statistical analysis of the TAM questionnaire comparing three Linked Data browsers
+(Virtuoso Faceted Browser, DBpediaBrowser and LODmilla).
+
+Usage:
+    python tam_analysis.py INPUT [-o statistics.csv] [--figures DIR]
+
+INPUT is either an .xlsx workbook with one sheet per tool or a text export where each
+sheet starts with a "## Sheet name: ..." line followed by its CSV content. Expected
+columns, in order: e-mail, name, tool, time (min), 18 Likert items (Q1-Q18), comment.
+"""
+import argparse
+import io
+import os
+import re
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import scikit_posthocs as sp
+import statsmodels.api as sm
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
+from scipy import stats
+
+TOOLS = ["Virtuoso Faceted Browser", "DBpediaBrowser", "LODmilla"]
+ABBR = {"Virtuoso Faceted Browser": "VF", "DBpediaBrowser": "DB", "LODmilla": "LM"}
+COLORS = {"Virtuoso Faceted Browser": "#eb6834", "DBpediaBrowser": "#2a78d6", "LODmilla": "#1baf7a"}
+TICK_LABELS = ["Virtuoso\nFaceted Browser", "DBpedia\nBrowser", "LODmilla"]
+SEED = 20260101  # only used for the jitter of the points in the box plots
+CONSTRUCTS = {
+    "PU": range(1, 6),
+    "PEOU": range(6, 11),
+    "BI": range(11, 15),
+    "AS": range(15, 19),
+}
+VARIABLES = ["Time", "PU", "PEOU", "BI", "AS"]
+ITEMS = [f"q{i}" for i in range(1, 19)]
+AS_ITEMS = ["q15", "q16", "q17", "q18"]
+CORRELATION_PAIRS = [
+    ("PEOU", "PU"), ("PU", "BI"), ("PEOU", "BI"),
+    ("Time", "PU"), ("Time", "PEOU"), ("Time", "BI"), ("Time", "AS"),
+    ("AS", "PU"), ("AS", "PEOU"), ("AS", "BI"),
+]
+
+
+def item_columns(construct):
+    return [f"q{i}" for i in CONSTRUCTS[construct]]
+
+
+def tool_from_sheet(name):
+    key = name.lower().replace(" ", "")
+    # The Virtuoso sheet was originally called "DBpedia Explorer"
+    if any(k in key for k in ("virtuoso", "faceted", "explorer")):
+        return "Virtuoso Faceted Browser"
+    if "browser" in key:
+        return "DBpediaBrowser"
+    if "lodmilla" in key:
+        return "LODmilla"
+    return None
+
+
+def read_sheets(path):
+    if path.lower().endswith((".xlsx", ".xlsm", ".xls")):
+        return pd.read_excel(path, sheet_name=None)
+
+    with open(path, encoding="utf-8") as f:
+        parts = re.split(r"^## Sheet name: (.*)$", f.read(), flags=re.M)
+    return {
+        parts[i].strip(): pd.read_csv(io.StringIO(parts[i + 1].strip()))
+        for i in range(1, len(parts), 2)
+    }
+
+
+def load_data(path):
+    sheets = {}
+    for name, df in read_sheets(path).items():
+        tool = tool_from_sheet(name)
+        if tool:
+            sheets[tool] = df
+    if set(sheets) != set(TOOLS):
+        raise ValueError(f"expected sheets for {TOOLS}, found {list(sheets)}")
+
+    frames = []
+    for tool in TOOLS:
+        df = sheets[tool].iloc[:, 3:22].copy()
+        df.columns = ["Time"] + ITEMS
+        df["tool"] = tool
+        frames.append(df)
+
+    data = pd.concat(frames, ignore_index=True)
+    data[["Time"] + ITEMS] = data[["Time"] + ITEMS].apply(pd.to_numeric)
+    return data
+
+
+def check_data(data):
+    counts = data["tool"].value_counts()
+    if data.isna().any().any():
+        raise ValueError("data has missing values")
+    if not (counts == 30).all():
+        raise ValueError(f"expected 30 responses per tool, got {counts.to_dict()}")
+    if not data[ITEMS].isin(range(1, 6)).all().all():
+        raise ValueError("Likert items outside the 1-5 range")
+    if (data["Time"] <= 0).any():
+        raise ValueError("non-positive completion time")
+
+
+def cronbach_alpha(items):
+    k = items.shape[1]
+    return k / (k - 1) * (1 - items.var(ddof=1).sum() / items.sum(axis=1).var(ddof=1))
+
+
+def zscore(s):
+    return (s - s.mean()) / s.std(ddof=1)
+
+
+def analyze(data):
+    for construct in CONSTRUCTS:
+        data[construct] = data[item_columns(construct)].mean(axis=1)
+
+    groups = {v: [data.loc[data["tool"] == t, v] for t in TOOLS] for v in VARIABLES}
+    n, k = len(data), len(TOOLS)
+    results = {}
+
+    results["alpha"] = {c: cronbach_alpha(data[item_columns(c)]) for c in CONSTRUCTS}
+
+    results["descriptive"] = {
+        v: {
+            t: {
+                "median": g.median(),
+                "q1": g.quantile(0.25),
+                "q3": g.quantile(0.75),
+                "mean": g.mean(),
+                "sd": g.std(ddof=1),
+            }
+            for t, g in zip(TOOLS, groups[v])
+        }
+        for v in VARIABLES
+    }
+
+    results["assumptions"] = {
+        v: {
+            "shapiro_p": {t: stats.shapiro(g).pvalue for t, g in zip(TOOLS, groups[v])},
+            "brown_forsythe_p": stats.levene(*groups[v], center="median").pvalue,
+        }
+        for v in VARIABLES
+    }
+
+    results["kruskal"] = {}
+    for v in VARIABLES:
+        h, p = stats.kruskal(*groups[v])
+        # Epsilon-squared style effect size; negative values are truncated to zero
+        eta2 = max(0.0, (h - k + 1) / (n - k))
+        results["kruskal"][v] = {"H": h, "p": p, "eta2H": eta2}
+
+    results["anova"] = {}
+    for v in VARIABLES:
+        f, p = stats.f_oneway(*groups[v])
+        results["anova"][v] = {"F": f, "p": p}
+
+    pairs = [(TOOLS[0], TOOLS[1]), (TOOLS[0], TOOLS[2]), (TOOLS[1], TOOLS[2])]
+    results["dunn_bonferroni"] = {}
+    for v in ["Time", "PU", "PEOU"]:
+        pvals = sp.posthoc_dunn(data, val_col=v, group_col="tool", p_adjust="bonferroni")
+        results["dunn_bonferroni"][v] = {
+            f"{ABBR[a]} x {ABBR[b]}": pvals.loc[a, b] for a, b in pairs
+        }
+
+    results["as_items"] = {}
+    for q in AS_ITEMS:
+        by_tool = [data.loc[data["tool"] == t, q] for t in TOOLS]
+        h, p = stats.kruskal(*by_tool)
+        results["as_items"][q] = {
+            **{f"{ABBR[t]}_median": g.median() for t, g in zip(TOOLS, by_tool)},
+            **{f"{ABBR[t]}_mean": g.mean() for t, g in zip(TOOLS, by_tool)},
+            "H": h,
+            "p": p,
+        }
+
+    results["spearman"] = {}
+    for a, b in CORRELATION_PAIRS:
+        rho, p = stats.spearmanr(data[a], data[b])
+        results["spearman"][f"{a}-{b}"] = {"rho": rho, "p": p}
+
+    pu_model = sm.OLS(zscore(data["PU"]), sm.add_constant(zscore(data["PEOU"]))).fit()
+    predictors = pd.concat([zscore(data["PU"]), zscore(data["PEOU"])], axis=1)
+    bi_model = sm.OLS(zscore(data["BI"]), sm.add_constant(predictors)).fit()
+    results["regression"] = {
+        "PU~PEOU": {
+            "beta_PEOU": pu_model.params["PEOU"],
+            "p_PEOU": pu_model.pvalues["PEOU"],
+            "R2": pu_model.rsquared,
+        },
+        "BI~PU+PEOU": {
+            "beta_PU": bi_model.params["PU"],
+            "p_PU": bi_model.pvalues["PU"],
+            "beta_PEOU": bi_model.params["PEOU"],
+            "p_PEOU": bi_model.pvalues["PEOU"],
+            "R2": bi_model.rsquared,
+        },
+    }
+
+    return results
+
+
+def boxplot(ax, data, variable, rng, ylim=None, neutral=False):
+    values = [data.loc[data["tool"] == t, variable].to_numpy() for t in TOOLS]
+    bp = ax.boxplot(values, positions=range(3), widths=0.5, patch_artist=True, showfliers=False,
+                    medianprops=dict(color="black", lw=1.2), whiskerprops=dict(lw=0.6),
+                    capprops=dict(lw=0.6), boxprops=dict(lw=0.6))
+    for patch, tool in zip(bp["boxes"], TOOLS):
+        patch.set_facecolor(COLORS[tool])
+        patch.set_alpha(0.35)
+    for i, (tool, x) in enumerate(zip(TOOLS, values)):
+        jitter = rng.uniform(-0.14, 0.14, len(x))
+        ax.scatter(i + jitter, x, s=7, color=COLORS[tool], alpha=0.85, lw=0, zorder=3)
+        ax.scatter(i, x.mean(), marker="D", s=18, facecolor="white", edgecolor="black", lw=0.7, zorder=4)
+    ax.set_xticks(range(3))
+    ax.set_xticklabels(TICK_LABELS, fontsize=7)
+    if ylim:
+        ax.set_ylim(*ylim)
+    if neutral:
+        ax.axhline(3, color="gray", ls="--", lw=0.6, zorder=0)
+
+
+def add_legend_entries(ax, neutral=False):
+    if neutral:
+        ax.plot([], [], color="gray", ls="--", lw=0.6, label="Neutral point")
+    ax.scatter([], [], marker="D", s=18, facecolor="white", edgecolor="black", lw=0.7, label="Mean")
+    ax.plot([], [], color="black", lw=1.2, label="Median")
+
+
+def plot_time(data):
+    fig, ax = plt.subplots(figsize=(3.5, 2.7))
+    boxplot(ax, data, "Time", np.random.default_rng(SEED + 1), ylim=(0, 55))
+    add_legend_entries(ax)
+    ax.legend(frameon=False, fontsize=7, loc="upper left", ncol=2, handlelength=1.2, columnspacing=1)
+    ax.set_xlabel("Tool")
+    ax.set_ylabel("Time (min)")
+    fig.tight_layout()
+    return fig
+
+
+def plot_constructs(data):
+    titles = {
+        "PU": "Perceived usefulness (PU)",
+        "PEOU": "Perceived ease of use (PEOU)",
+        "BI": "Behavioral intention (BI)",
+    }
+    rng = np.random.default_rng(SEED + 2)
+    fig, axes = plt.subplots(1, 3, figsize=(7.16, 2.5), sharey=True)
+    for ax, (construct, title) in zip(axes, titles.items()):
+        boxplot(ax, data, construct, rng, ylim=(0.8, 5.2), neutral=True)
+        ax.set_title(title, fontsize=8)
+    axes[0].set_ylabel("Score (1–5)")
+    add_legend_entries(axes[2], neutral=True)
+    fig.legend(*axes[2].get_legend_handles_labels(), frameon=False, fontsize=7,
+               loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.02))
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    return fig
+
+
+def significance_stars(p):
+    if p < 0.001:
+        return "***"
+    if p < 0.01:
+        return "**"
+    if p < 0.05:
+        return "*"
+    return ""
+
+
+def plot_tam_model(results):
+    fig, (ax_corr, ax_model) = plt.subplots(1, 2, figsize=(7.16, 2.9),
+                                            gridspec_kw=dict(width_ratios=[1, 1.1]))
+
+    names = ["PEOU", "PU", "BI", "Time"]
+    spearman = results["spearman"]
+
+    def correlation(a, b):
+        return spearman.get(f"{a}-{b}") or spearman[f"{b}-{a}"]
+
+    matrix = np.array([[1.0 if a == b else correlation(a, b)["rho"] for b in names] for a in names])
+    im = ax_corr.imshow(matrix, cmap="RdBu_r", vmin=-1, vmax=1)
+    for i, a in enumerate(names):
+        for j, b in enumerate(names):
+            if i == j:
+                ax_corr.text(j, i, "1", ha="center", va="center", fontsize=7, color="white")
+                continue
+            r = correlation(a, b)
+            ax_corr.text(j, i, f"{r['rho']:.2f}{significance_stars(r['p'])}", ha="center", va="center",
+                         fontsize=7, color="white" if abs(r["rho"]) > 0.6 else "black")
+    ax_corr.set_xticks(range(4))
+    ax_corr.set_xticklabels(names)
+    ax_corr.set_yticks(range(4))
+    ax_corr.set_yticklabels(names)
+    for spine in ax_corr.spines.values():
+        spine.set_visible(False)
+    ax_corr.set_title("(a) Spearman correlations", fontsize=8)
+    cbar = fig.colorbar(im, ax=ax_corr, fraction=0.046, pad=0.03)
+    cbar.ax.tick_params(labelsize=7)
+    cbar.set_label("ρ", fontsize=8)
+
+    ax_model.set_xlim(0, 10)
+    ax_model.set_ylim(0, 6)
+    ax_model.axis("off")
+    ax_model.set_title("(b) Standardized coefficients (β)", fontsize=8)
+
+    def node(x, y, label):
+        ax_model.add_patch(FancyBboxPatch((x - 1, y - 0.45), 2, 0.9, boxstyle="round,pad=0.02,rounding_size=.15",
+                                          fc="white", ec="black", lw=0.8))
+        ax_model.text(x, y, label, ha="center", va="center", fontsize=9, weight="bold")
+
+    def arrow(start, end, label, offset, ls="-"):
+        ax_model.add_patch(FancyArrowPatch(start, end, arrowstyle="-|>", mutation_scale=9, lw=1.1,
+                                           color="black", ls=ls, shrinkA=2, shrinkB=2))
+        x = (start[0] + end[0]) / 2 + offset[0]
+        y = (start[1] + end[1]) / 2 + offset[1]
+        ax_model.text(x, y, label, fontsize=7.5, ha="center", va="center", bbox=dict(fc="white", ec="none", pad=1))
+
+    def beta_label(beta, p):
+        stars = significance_stars(p)
+        return f"β = {beta:.2f}{stars}" if stars else f"β = {beta:.2f} (n.s.)"
+
+    pu, bi = results["regression"]["PU~PEOU"], results["regression"]["BI~PU+PEOU"]
+    node(1.4, 3, "PEOU")
+    node(5, 5, "PU")
+    node(8.6, 3, "BI")
+    arrow((2.0, 3.5), (4.4, 4.6), beta_label(pu["beta_PEOU"], pu["p_PEOU"]), (-0.9, 0.35))
+    arrow((5.6, 4.6), (8.0, 3.5), beta_label(bi["beta_PU"], bi["p_PU"]), (0.9, 0.35))
+    arrow((2.4, 3), (7.6, 3), beta_label(bi["beta_PEOU"], bi["p_PEOU"]), (0, -0.45),
+          ls="-" if bi["p_PEOU"] < 0.05 else "--")
+    ax_model.text(5, 0.6, f"R² (PU) = {pu['R2']:.2f};  R² (BI) = {bi['R2']:.2f}", ha="center", fontsize=7.5)
+    ax_model.text(5, 0.05, "* p < 0.05; ** p < 0.01; *** p < 0.001", ha="center", fontsize=7)
+
+    fig.tight_layout()
+    return fig
+
+
+def save_figures(data, results, folder):
+    os.makedirs(folder, exist_ok=True)
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 8,
+        "axes.linewidth": 0.6,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "pdf.fonttype": 42,
+    })
+    figures = {
+        "Fig1_time": plot_time(data),
+        "Fig2_constructs": plot_constructs(data),
+        "Fig3_tam_model": plot_tam_model(results),
+    }
+    for name, fig in figures.items():
+        path = os.path.join(folder, name)
+        fig.savefig(path + ".png", dpi=300, bbox_inches="tight", facecolor="white")
+        fig.savefig(path + ".pdf", bbox_inches="tight", facecolor="white",
+                    metadata={"CreationDate": None, "ModDate": None})
+        plt.close(fig)
+
+
+def flatten(d, prefix=""):
+    rows = {}
+    for key, value in d.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            rows.update(flatten(value, name + "."))
+        else:
+            rows[name] = float(value)
+    return rows
+
+
+def fmt_p(p):
+    return "< 0.001" if p < 0.0005 else f"{p:.3f}"
+
+
+def print_report(results):
+    print("Cronbach's alpha")
+    for c, a in results["alpha"].items():
+        print(f"  {c:5s} {a:.2f}")
+
+    print("\nDescriptive statistics: median [Q1-Q3]; mean (SD)")
+    for v in VARIABLES:
+        dec = 1 if v == "Time" else 2
+        print(f"  {v}")
+        for t in TOOLS:
+            d = results["descriptive"][v][t]
+            print(f"    {t:25s} {d['median']:.{dec}f} [{d['q1']:.{dec}f}-{d['q3']:.{dec}f}]; "
+                  f"{d['mean']:.{dec}f} ({d['sd']:.{dec}f})")
+
+    print("\nKruskal-Wallis")
+    for v in VARIABLES:
+        r = results["kruskal"][v]
+        print(f"  {v:5s} H(2) = {r['H']:.2f}  p = {fmt_p(r['p'])}  eta2H = {r['eta2H']:.2f}")
+
+    print("\nDunn post-hoc (Bonferroni)")
+    for v, comparisons in results["dunn_bonferroni"].items():
+        cells = "  ".join(f"{pair}: {fmt_p(p)}" for pair, p in comparisons.items())
+        print(f"  {v:5s} {cells}")
+
+    print("\nSpearman correlations (N = 90)")
+    for pair, r in results["spearman"].items():
+        print(f"  {pair:10s} rho = {r['rho']:.2f}  p = {fmt_p(r['p'])}")
+
+    print("\nStandardized regressions")
+    pu, bi = results["regression"]["PU~PEOU"], results["regression"]["BI~PU+PEOU"]
+    print(f"  PU ~ PEOU       beta = {pu['beta_PEOU']:.2f} (p = {fmt_p(pu['p_PEOU'])}), R2 = {pu['R2']:.2f}")
+    print(f"  BI ~ PU + PEOU  beta_PU = {bi['beta_PU']:.2f} (p = {fmt_p(bi['p_PU'])}), "
+          f"beta_PEOU = {bi['beta_PEOU']:.2f} (p = {fmt_p(bi['p_PEOU'])}), R2 = {bi['R2']:.2f}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("input")
+    parser.add_argument("-o", "--output", default="statistics.csv",
+                        help="CSV file with every computed statistic")
+    parser.add_argument("--figures", metavar="DIR", default="figures",
+                        help="folder where the figures are saved (PNG and PDF)")
+    args = parser.parse_args()
+
+    data = load_data(args.input)
+    check_data(data)
+    results = analyze(data)
+
+    print_report(results)
+    pd.Series(flatten(results), name="value").rename_axis("statistic").to_csv(
+        args.output, float_format="%.10g")
+    print(f"\nAll statistics saved to {args.output}")
+
+    save_figures(data, results, args.figures)
+    print(f"Figures saved to {args.figures}/")
+
+
+if __name__ == "__main__":
+    main()
