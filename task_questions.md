@@ -44,4 +44,4 @@ The answers were not scored; only the self-reported completion time was analyzed
 
 ## 4. Questionnaire
 
-After the task, participants rated 18 statements on a five-point Likert scale (1 = strongly disagree; 5 = strongly agree) and could leave an open comment. The items are listed in Table 1 of the article.
+After the task, participants rated 18 statements on a five-point Likert scale (1 = strongly disagree; 5 = strongly agree). The items are listed in Table 1 of the article.

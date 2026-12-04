@@ -32,12 +32,15 @@ TOOLS = ["Virtuoso Faceted Browser", "DBpediaBrowser", "LODmilla"]
 ABBR = {"Virtuoso Faceted Browser": "VF", "DBpediaBrowser": "DB", "LODmilla": "LM"}
 COLORS = {"Virtuoso Faceted Browser": "#eb6834", "DBpediaBrowser": "#2a78d6", "LODmilla": "#1baf7a"}
 TICK_LABELS = ["Virtuoso\nFaceted Browser", "DBpedia\nBrowser", "LODmilla"]
-SEED = 20260101  # only used for the jitter of the points in the box plots
+SEED = 20260101  # jitter of the points in the box plots and bootstrap resampling
+N_BOOT = 10000
 CONSTRUCTS = {
     "PU": range(1, 6),
     "PEOU": range(6, 11),
     "BI": range(11, 15),
 }
+# Q15-Q18 (items on similar systems) are not a construct: Q15 and Q17 describe the
+# participant, whereas Q16 and Q18 evaluate the tool just used. They are analyzed one by one.
 VARIABLES = ["Time", "PU", "PEOU", "BI"]
 ITEMS = [f"q{i}" for i in range(1, 19)]
 AS_ITEMS = ["q15", "q16", "q17", "q18"]
@@ -140,6 +143,41 @@ def htmt(data, items_a, items_b):
     return between / np.sqrt(mean_within(items_a) * mean_within(items_b))
 
 
+def dunn_z(data, variable, a, b):
+    """Dunn's z for groups a and b (positive when a has higher ranks), with tie correction."""
+    ranks = data[variable].rank()
+    n = data.groupby("tool").size()
+    mean_rank = ranks.groupby(data["tool"]).mean()
+    _, counts = np.unique(data[variable], return_counts=True)
+    total = len(data)
+    sigma2 = total * (total + 1) / 12 - (counts ** 3 - counts).sum() / (12 * (total - 1))
+    return (mean_rank[a] - mean_rank[b]) / np.sqrt(sigma2 * (1 / n[a] + 1 / n[b]))
+
+
+def tool_dummies(data):
+    return pd.get_dummies(data["tool"])[TOOLS[1:]].astype(float)
+
+
+def partial_spearman(data, a, b):
+    """Spearman correlation between a and b controlling for the tool (ranks residualized on dummies)."""
+    x = sm.add_constant(tool_dummies(data))
+    res_a = sm.OLS(data[a].rank(), x).fit().resid
+    res_b = sm.OLS(data[b].rank(), x).fit().resid
+    r = np.corrcoef(res_a, res_b)[0, 1]
+    df = len(data) - 2 - (len(TOOLS) - 1)
+    t = r * np.sqrt(df / (1 - r ** 2))
+    return r, 2 * stats.t.sf(abs(t), df)
+
+
+def hodges_lehmann(x, y, rng):
+    """Hodges-Lehmann shift (median of pairwise differences x - y) with a 95% bootstrap CI."""
+    estimate = np.median(np.subtract.outer(x, y))
+    boot = [np.median(np.subtract.outer(rng.choice(x, len(x)), rng.choice(y, len(y))))
+            for _ in range(N_BOOT)]
+    low, high = np.percentile(boot, [2.5, 97.5])
+    return estimate, low, high
+
+
 # Sensitivity analyses: Q5 is worded as an intention to use, Q2 mentions effort
 PU_VARIANTS = {
     "PU without Q5": [f"q{i}" for i in (1, 2, 3, 4)],
@@ -221,6 +259,23 @@ def analyze(data):
             f"{ABBR[a]} x {ABBR[b]}": pvals.loc[a, b] for a, b in pairs
         }
 
+    # Effect size per pair: r = |z| / sqrt(n), n = size of the two groups compared
+    results["dunn_z_r"] = {}
+    for v in ["Time", "PU", "PEOU"]:
+        results["dunn_z_r"][v] = {}
+        for a, b in pairs:
+            z = dunn_z(data, v, a, b)
+            n_pair = (data["tool"] == a).sum() + (data["tool"] == b).sum()
+            results["dunn_z_r"][v][f"{ABBR[a]} x {ABBR[b]}"] = {"z": z, "r": abs(z) / np.sqrt(n_pair)}
+
+    # BI did not differ: size of the differences the data cannot rule out
+    rng = np.random.default_rng(SEED)
+    results["bi_hodges_lehmann"] = {}
+    for a, b in pairs:
+        est, low, high = hodges_lehmann(data.loc[data["tool"] == a, "BI"].to_numpy(),
+                                        data.loc[data["tool"] == b, "BI"].to_numpy(), rng)
+        results["bi_hodges_lehmann"][f"{ABBR[a]} - {ABBR[b]}"] = {"HL": est, "ci_low": low, "ci_high": high}
+
     q15 = sp.posthoc_dunn(data, val_col="q15", group_col="tool", p_adjust="bonferroni")
     results["q15_dunn"] = {f"{ABBR[a]} x {ABBR[b]}": q15.loc[a, b] for a, b in pairs}
 
@@ -247,6 +302,32 @@ def analyze(data):
         results["spearman"][f"{a}-{b}"] = {"rho": rho, "p": p}
 
     results["regression"] = tam_regressions(data["PU"], data["PEOU"], data["BI"])
+
+    # Controlling for the tool: partial and within-group correlations, regressions with dummies
+    results["spearman_by_tool"] = {}
+    for a, b in CORRELATION_PAIRS:
+        r, p = partial_spearman(data, a, b)
+        entry = {"partial_rho": r, "partial_p": p}
+        for t in TOOLS:
+            sub = data[data["tool"] == t]
+            rho, rho_p = stats.spearmanr(sub[a], sub[b])
+            entry[f"{ABBR[t]}_rho"] = rho
+            entry[f"{ABBR[t]}_p"] = rho_p
+        results["spearman_by_tool"][f"{a}-{b}"] = entry
+
+    dummies = tool_dummies(data)
+    dummies.columns = [ABBR[t] for t in dummies.columns]
+    x_pu = sm.add_constant(pd.concat([zscore(data["PEOU"]).rename("PEOU"), dummies], axis=1))
+    x_bi = sm.add_constant(pd.concat([zscore(data["PU"]).rename("PU"), zscore(data["PEOU"]).rename("PEOU"),
+                                      dummies], axis=1))
+    pu_tool = sm.OLS(zscore(data["PU"]), x_pu).fit()
+    bi_tool = sm.OLS(zscore(data["BI"]), x_bi).fit()
+    results["regression_with_tool"] = {
+        "PU~PEOU+tool": {**{f"b_{k}": pu_tool.params[k] for k in x_pu.columns[1:]},
+                         **{f"p_{k}": pu_tool.pvalues[k] for k in x_pu.columns[1:]}, "R2": pu_tool.rsquared},
+        "BI~PU+PEOU+tool": {**{f"b_{k}": bi_tool.params[k] for k in x_bi.columns[1:]},
+                            **{f"p_{k}": bi_tool.pvalues[k] for k in x_bi.columns[1:]}, "R2": bi_tool.rsquared},
+    }
 
     results["htmt"] = {
         "PU-PEOU": htmt(data, item_columns("PU"), item_columns("PEOU")),
@@ -476,6 +557,15 @@ def print_report(results):
         cells = "  ".join(f"{pair}: {fmt_p(p)}" for pair, p in comparisons.items())
         print(f"  {v:5s} {cells}")
 
+    print("\nDunn effect sizes: z (positive = first tool higher), r = |z|/sqrt(n_pair)")
+    for v, comparisons in results["dunn_z_r"].items():
+        cells = "  ".join(f"{pair}: z = {c['z']:.2f}, r = {c['r']:.2f}" for pair, c in comparisons.items())
+        print(f"  {v:5s} {cells}")
+
+    print("\nBI: Hodges-Lehmann shift with 95% bootstrap CI")
+    for pair, c in results["bi_hodges_lehmann"].items():
+        print(f"  {pair}: {c['HL']:.2f} [{c['ci_low']:.2f}, {c['ci_high']:.2f}]")
+
     print("\nItems on similar systems (Kruskal-Wallis by item)")
     for q, r in results["as_items"].items():
         medians = "; ".join(f"{ABBR[t]} {r[ABBR[t] + '_median']:.1f}" for t in TOOLS)
@@ -493,12 +583,22 @@ def print_report(results):
     for pair, r in results["spearman"].items():
         print(f"  {pair:10s} rho = {r['rho']:.2f}  p = {fmt_p(r['p'])}")
 
+    print("\nSpearman controlling for the tool: partial rho | within VF / DB / LM")
+    for pair, e in results["spearman_by_tool"].items():
+        within = " / ".join(f"{e[ABBR[t] + '_rho']:.2f} (p = {fmt_p(e[ABBR[t] + '_p'])})" for t in TOOLS)
+        print(f"  {pair:10s} {e['partial_rho']:.2f} (p = {fmt_p(e['partial_p'])}) | {within}")
+
     print("\nStandardized regressions")
     pu, bi = results["regression"]["PU~PEOU"], results["regression"]["BI~PU+PEOU"]
     print(f"  PU ~ PEOU       beta = {pu['beta_PEOU']:.2f} (p = {fmt_p(pu['p_PEOU'])}), R2 = {pu['R2']:.2f}")
     print(f"  BI ~ PU + PEOU  beta_PU = {bi['beta_PU']:.2f} (p = {fmt_p(bi['p_PU'])}), "
           f"beta_PEOU = {bi['beta_PEOU']:.2f} (p = {fmt_p(bi['p_PEOU'])}), R2 = {bi['R2']:.2f}, "
           f"VIF = {bi['VIF']:.2f}")
+
+    for name, m in results["regression_with_tool"].items():
+        terms = ", ".join(f"{k[2:]} = {v:.2f} (p = {fmt_p(m['p_' + k[2:]])})"
+                          for k, v in m.items() if k.startswith("b_"))
+        print(f"  {name}: {terms}, R2 = {m['R2']:.2f}   (tool reference: VF)")
 
     print("\nDiscriminant validity (HTMT)")
     for pair, value in results["htmt"].items():
