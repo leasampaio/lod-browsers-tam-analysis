@@ -53,7 +53,6 @@ def item_columns(construct):
 
 def tool_from_sheet(name):
     key = name.lower().replace(" ", "")
-    # The Virtuoso sheet was originally called "DBpedia Explorer"
     if any(k in key for k in ("virtuoso", "faceted", "explorer")):
         return "Virtuoso Faceted Browser"
     if "browser" in key:
