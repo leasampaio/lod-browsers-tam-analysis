@@ -26,8 +26,7 @@ This file reproduces, in English translation, the instructions and the five task
 
 ## 2. Practical activity
 
-> Choose one of the tools below and use it to search for the answers to the following five questions. Time yourself during your attempt.
-> Available tools (you may choose more than one):
+> Choose  the tool you have been assigned:
 >
 > - Virtuoso: https://dbpedia.org/fct/
 > - LODmilla: https://munkapad.sztaki.hu/lodmilla/
