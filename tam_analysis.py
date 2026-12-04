@@ -5,9 +5,11 @@ Statistical analysis of the TAM questionnaire comparing three Linked Data browse
 Usage:
     python tam_analysis.py INPUT [-o statistics.csv] [--figures DIR]
 
-INPUT is either an .xlsx workbook with one sheet per tool or a text export where each
-sheet starts with a "## Sheet name: ..." line followed by its CSV content. Expected
-columns, in order: e-mail, name, tool, time (min), 18 Likert items (Q1-Q18), comment.
+INPUT is one of:
+  - a CSV file with the columns id, ferramenta, tempo, Q1-Q18 (one row per participant);
+  - an .xlsx workbook with one sheet per tool, or a text export where each sheet starts
+    with a "## Sheet name: ..." line followed by its CSV content. Expected columns, in
+    order: e-mail, name, tool, time (min), 18 Likert items (Q1-Q18), comment.
 """
 import argparse
 import io
@@ -23,6 +25,8 @@ import scikit_posthocs as sp
 import statsmodels.api as sm
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 from scipy import stats
+from statsmodels.stats.oneway import anova_oneway
+from statsmodels.stats.outliers_influence import variance_inflation_factor
 
 TOOLS = ["Virtuoso Faceted Browser", "DBpediaBrowser", "LODmilla"]
 ABBR = {"Virtuoso Faceted Browser": "VF", "DBpediaBrowser": "DB", "LODmilla": "LM"}
@@ -73,7 +77,18 @@ def read_sheets(path):
     }
 
 
+def load_csv(path):
+    raw = pd.read_csv(path)
+    data = raw.rename(columns={"ferramenta": "tool", "tempo": "Time",
+                               **{f"Q{i}": f"q{i}" for i in range(1, 19)}})
+    data = data[["Time"] + ITEMS + ["tool"]].copy()
+    data[["Time"] + ITEMS] = data[["Time"] + ITEMS].apply(pd.to_numeric)
+    return data
+
+
 def load_data(path):
+    if path.lower().endswith(".csv"):
+        return load_csv(path)
     sheets = {}
     for name, df in read_sheets(path).items():
         tool = tool_from_sheet(name)
@@ -115,6 +130,47 @@ def zscore(s):
     return (s - s.mean()) / s.std(ddof=1)
 
 
+def htmt(data, items_a, items_b):
+    """Heterotrait-monotrait ratio of correlations (Henseler et al., 2015)."""
+    corr = data[items_a + items_b].corr().abs()
+
+    def mean_within(items):
+        c = corr.loc[items, items].to_numpy()
+        n = len(items)
+        return (c.sum() - n) / (n * n - n)
+
+    between = corr.loc[items_a, items_b].to_numpy().mean()
+    return between / np.sqrt(mean_within(items_a) * mean_within(items_b))
+
+
+# Sensitivity analyses: Q5 is worded as an intention to use, Q2 mentions effort
+PU_VARIANTS = {
+    "PU without Q5": [f"q{i}" for i in (1, 2, 3, 4)],
+    "PU without Q2 and Q5": [f"q{i}" for i in (1, 3, 4)],
+}
+
+
+def tam_regressions(pu, peou, bi):
+    pu_model = sm.OLS(zscore(pu), sm.add_constant(zscore(peou).rename("PEOU"))).fit()
+    predictors = sm.add_constant(pd.concat([zscore(pu).rename("PU"), zscore(peou).rename("PEOU")], axis=1))
+    bi_model = sm.OLS(zscore(bi), predictors).fit()
+    return {
+        "PU~PEOU": {
+            "beta_PEOU": pu_model.params["PEOU"],
+            "p_PEOU": pu_model.pvalues["PEOU"],
+            "R2": pu_model.rsquared,
+        },
+        "BI~PU+PEOU": {
+            "beta_PU": bi_model.params["PU"],
+            "p_PU": bi_model.pvalues["PU"],
+            "beta_PEOU": bi_model.params["PEOU"],
+            "p_PEOU": bi_model.pvalues["PEOU"],
+            "R2": bi_model.rsquared,
+            "VIF": variance_inflation_factor(predictors.to_numpy(), 1),
+        },
+    }
+
+
 def analyze(data):
     for construct in CONSTRUCTS:
         data[construct] = data[item_columns(construct)].mean(axis=1)
@@ -154,10 +210,11 @@ def analyze(data):
         eta2 = max(0.0, (h - k + 1) / (n - k))
         results["kruskal"][v] = {"H": h, "p": p, "eta2H": eta2}
 
-    results["anova"] = {}
+    # Welch's ANOVA (does not assume equal variances) as a robustness check
+    results["welch_anova"] = {}
     for v in VARIABLES:
-        f, p = stats.f_oneway(*groups[v])
-        results["anova"][v] = {"F": f, "p": p}
+        w = anova_oneway(data[v], data["tool"], use_var="unequal")
+        results["welch_anova"][v] = {"F": w.statistic, "df1": w.df[0], "df2": w.df[1], "p": w.pvalue}
 
     pairs = [(TOOLS[0], TOOLS[1]), (TOOLS[0], TOOLS[2]), (TOOLS[1], TOOLS[2])]
     results["dunn_bonferroni"] = {}
@@ -183,23 +240,31 @@ def analyze(data):
         rho, p = stats.spearmanr(data[a], data[b])
         results["spearman"][f"{a}-{b}"] = {"rho": rho, "p": p}
 
-    pu_model = sm.OLS(zscore(data["PU"]), sm.add_constant(zscore(data["PEOU"]))).fit()
-    predictors = pd.concat([zscore(data["PU"]), zscore(data["PEOU"])], axis=1)
-    bi_model = sm.OLS(zscore(data["BI"]), sm.add_constant(predictors)).fit()
-    results["regression"] = {
-        "PU~PEOU": {
-            "beta_PEOU": pu_model.params["PEOU"],
-            "p_PEOU": pu_model.pvalues["PEOU"],
-            "R2": pu_model.rsquared,
-        },
-        "BI~PU+PEOU": {
-            "beta_PU": bi_model.params["PU"],
-            "p_PU": bi_model.pvalues["PU"],
-            "beta_PEOU": bi_model.params["PEOU"],
-            "p_PEOU": bi_model.pvalues["PEOU"],
-            "R2": bi_model.rsquared,
-        },
+    results["regression"] = tam_regressions(data["PU"], data["PEOU"], data["BI"])
+
+    results["htmt"] = {
+        "PU-PEOU": htmt(data, item_columns("PU"), item_columns("PEOU")),
+        "PU-BI": htmt(data, item_columns("PU"), item_columns("BI")),
+        "PEOU-BI": htmt(data, item_columns("PEOU"), item_columns("BI")),
     }
+
+    results["sensitivity"] = {}
+    for name, items in PU_VARIANTS.items():
+        pu = data[items].mean(axis=1)
+        h, p = stats.kruskal(*[pu[data["tool"] == t] for t in TOOLS])
+        dunn = sp.posthoc_dunn(data.assign(PU_alt=pu), val_col="PU_alt", group_col="tool",
+                               p_adjust="bonferroni")
+        rho, rho_p = stats.spearmanr(pu, data["BI"])
+        results["sensitivity"][name] = {
+            "alpha": cronbach_alpha(data[items]),
+            "H": h,
+            "p": p,
+            **{f"dunn {ABBR[a]} x {ABBR[b]}": dunn.loc[a, b] for a, b in pairs},
+            "rho_PU-BI": rho,
+            "p_rho_PU-BI": rho_p,
+            **{f"BI~PU+PEOU {k}": v
+               for k, v in tam_regressions(pu, data["PEOU"], data["BI"])["BI~PU+PEOU"].items()},
+        }
 
     return results
 
@@ -395,6 +460,11 @@ def print_report(results):
         r = results["kruskal"][v]
         print(f"  {v:5s} H(2) = {r['H']:.2f}  p = {fmt_p(r['p'])}  eta2H = {r['eta2H']:.2f}")
 
+    print("\nWelch's ANOVA")
+    for v in VARIABLES:
+        r = results["welch_anova"][v]
+        print(f"  {v:5s} F({r['df1']:.0f}, {r['df2']:.1f}) = {r['F']:.2f}  p = {fmt_p(r['p'])}")
+
     print("\nDunn post-hoc (Bonferroni)")
     for v, comparisons in results["dunn_bonferroni"].items():
         cells = "  ".join(f"{pair}: {fmt_p(p)}" for pair, p in comparisons.items())
@@ -408,7 +478,21 @@ def print_report(results):
     pu, bi = results["regression"]["PU~PEOU"], results["regression"]["BI~PU+PEOU"]
     print(f"  PU ~ PEOU       beta = {pu['beta_PEOU']:.2f} (p = {fmt_p(pu['p_PEOU'])}), R2 = {pu['R2']:.2f}")
     print(f"  BI ~ PU + PEOU  beta_PU = {bi['beta_PU']:.2f} (p = {fmt_p(bi['p_PU'])}), "
-          f"beta_PEOU = {bi['beta_PEOU']:.2f} (p = {fmt_p(bi['p_PEOU'])}), R2 = {bi['R2']:.2f}")
+          f"beta_PEOU = {bi['beta_PEOU']:.2f} (p = {fmt_p(bi['p_PEOU'])}), R2 = {bi['R2']:.2f}, "
+          f"VIF = {bi['VIF']:.2f}")
+
+    print("\nDiscriminant validity (HTMT)")
+    for pair, value in results["htmt"].items():
+        print(f"  {pair:8s} {value:.2f}")
+
+    print("\nSensitivity analyses (PU recomputed)")
+    for name, r in results["sensitivity"].items():
+        dunn = "  ".join(f"{k[5:]}: {fmt_p(v)}" for k, v in r.items() if k.startswith("dunn"))
+        print(f"  {name}: alpha = {r['alpha']:.2f}; Kruskal-Wallis H(2) = {r['H']:.2f}, p = {fmt_p(r['p'])}")
+        print(f"    Dunn  {dunn}")
+        print(f"    rho PU-BI = {r['rho_PU-BI']:.2f}; BI ~ PU + PEOU: beta_PU = {r['BI~PU+PEOU beta_PU']:.2f} "
+              f"(p = {fmt_p(r['BI~PU+PEOU p_PU'])}), beta_PEOU = {r['BI~PU+PEOU beta_PEOU']:.2f} "
+              f"(p = {fmt_p(r['BI~PU+PEOU p_PEOU'])}), R2 = {r['BI~PU+PEOU R2']:.2f}")
 
 
 def main():
