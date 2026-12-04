@@ -20,9 +20,9 @@ This file reproduces, in English translation, the instructions and the five task
 - Title: *What is Linked Open Data? A Tolkien Example* (Digital Tolkien Project)
 - Link: https://www.youtube.com/watch?v=R_3Vq8OhdQM
 - Watching it was optional.
-- Duration: [FILL IN, e.g. 4 min]
-- Language: [FILL IN]
-- Shows any of the evaluated tools: [FILL IN: yes/no]
+- Duration: 6m10s
+- Language: English
+- Shows any of the evaluated tools: No
 
 ## 2. Practical activity
 
