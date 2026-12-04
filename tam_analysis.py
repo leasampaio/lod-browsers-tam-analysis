@@ -37,15 +37,13 @@ CONSTRUCTS = {
     "PU": range(1, 6),
     "PEOU": range(6, 11),
     "BI": range(11, 15),
-    "AS": range(15, 19),
 }
-VARIABLES = ["Time", "PU", "PEOU", "BI", "AS"]
+VARIABLES = ["Time", "PU", "PEOU", "BI"]
 ITEMS = [f"q{i}" for i in range(1, 19)]
 AS_ITEMS = ["q15", "q16", "q17", "q18"]
 CORRELATION_PAIRS = [
     ("PEOU", "PU"), ("PU", "BI"), ("PEOU", "BI"),
-    ("Time", "PU"), ("Time", "PEOU"), ("Time", "BI"), ("Time", "AS"),
-    ("AS", "PU"), ("AS", "PEOU"), ("AS", "BI"),
+    ("Time", "PU"), ("Time", "PEOU"), ("Time", "BI"),
 ]
 
 
@@ -224,6 +222,9 @@ def analyze(data):
             f"{ABBR[a]} x {ABBR[b]}": pvals.loc[a, b] for a, b in pairs
         }
 
+    q15 = sp.posthoc_dunn(data, val_col="q15", group_col="tool", p_adjust="bonferroni")
+    results["q15_dunn"] = {f"{ABBR[a]} x {ABBR[b]}": q15.loc[a, b] for a, b in pairs}
+
     results["as_items"] = {}
     for q in AS_ITEMS:
         by_tool = [data.loc[data["tool"] == t, q] for t in TOOLS]
@@ -234,6 +235,12 @@ def analyze(data):
             "H": h,
             "p": p,
         }
+
+    results["as_item_correlations"] = {}
+    for q in AS_ITEMS:
+        for c in ["PU", "PEOU", "BI"]:
+            rho, p = stats.spearmanr(data[q], data[c])
+            results["as_item_correlations"][f"{q}-{c}"] = {"rho": rho, "p": p}
 
     results["spearman"] = {}
     for a, b in CORRELATION_PAIRS:
@@ -469,6 +476,19 @@ def print_report(results):
     for v, comparisons in results["dunn_bonferroni"].items():
         cells = "  ".join(f"{pair}: {fmt_p(p)}" for pair, p in comparisons.items())
         print(f"  {v:5s} {cells}")
+
+    print("\nItems on similar systems (Kruskal-Wallis by item)")
+    for q, r in results["as_items"].items():
+        medians = "; ".join(f"{ABBR[t]} {r[ABBR[t] + '_median']:.1f}" for t in TOOLS)
+        print(f"  {q.upper():4s} {medians}  H(2) = {r['H']:.2f}  p = {fmt_p(r['p'])}")
+    q15 = results["q15_dunn"]
+    print("  Q15 Dunn (Bonferroni): " + "  ".join(f"{k}: {fmt_p(v)}" for k, v in q15.items()))
+    print("  Spearman with the TAM constructs")
+    for q in AS_ITEMS:
+        cells = "  ".join(f"{c} {results['as_item_correlations'][f'{q}-{c}']['rho']:.2f} "
+                          f"(p = {fmt_p(results['as_item_correlations'][f'{q}-{c}']['p'])})"
+                          for c in ["PU", "PEOU", "BI"])
+        print(f"    {q.upper():4s} {cells}")
 
     print("\nSpearman correlations (N = 90)")
     for pair, r in results["spearman"].items():
